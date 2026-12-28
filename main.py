@@ -1,22 +1,497 @@
-VERSION = "0.967 13.1.24" # ticker change to scolling display 
-#VERSION = "0.966 12.1.24" # remove deep sleep mode
-#VERSION = "0.965 23.12.23" # ticker display and motd, new comand "d" decoder verbose on/off  
-#VERSION = "0.964 20.12.23" #speed controll command r,l,h 
-# 5.12.23 version 0.963 test ok :-)
-# 4.12.23 version 0.962 weighting 
-# 2.12.23 version 0.961 wpm issu is solve
-# 28.11.23 version 0.95
-# 23.11.23 self.cq_liste and threshold_key in json file include
-# 21.11.23 ready for new version MicroPython v1.21.0 on 2023-10-05
-# bluetooth module gelöscht, lief mit der neuen version MicroPython v1.21.0 on 2023-10-05; fehler nicht gefunden??
-#
-# esp32 Version 24.12.2022 save data in filesystem
-# esp32 Version  25.07.2022 poti wpm
-# esp32 Version  22.07.2022
-# esp32 Version  11.07.2022
-# esp32 version  2.4.2023 text2cw break eingebaut
-#
-#
+try:
+    from time import ticks_diff, ticks_add
+except ImportError:
+    def ticks_diff(a, b):
+        return a - b
+
+    def ticks_add(a, b):
+        return a + b
+
+MORSE = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/?.,=",
+    (".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- "
+     ".--. --.- .-. ... - ..- ...- .-- -..- -.-- --.. "
+     "----- .---- ..--- ...-- ....- ..... -.... --... ---.. ----. "
+     "-..-. ..--.. .-.-.- --..-- -...-").split()))
+
+
+class Player:
+    def __init__(self,key,wpm=18):
+        self.key=key
+        self.local=wpm
+        self.stop()
+
+    def stop(self):
+        if getattr(self,"down",False):
+            self.key(False)
+        self.down=self.busy=False
+        self.queue=[]
+        self.pattern=""
+        self.deadline=None
+
+    def cycle(self,now):
+        if self.deadline is not None and ticks_diff(now, self.deadline) < 0:
+            return
+        if self.down:
+            self.key(False)
+            self.down = False
+            self.deadline = ticks_add(now, self.unit * (1 if self.pattern else 3))
+            return
+        if not self.pattern:
+            if not self.queue:
+                if self.busy:
+                    self.busy = False
+
+                self.deadline = None
+                return
+            c = self.queue.pop(0)
+
+            if c == ' ':
+                if self.busy:
+                    self.deadline = ticks_add(now, 4 * self.unit)
+                return
+            self.pattern = MORSE[c]
+            self.unit = round(1200 / self.local)
+            if not self.busy:
+                self.busy = True
+
+        self.down = True
+        self.key(True)
+        self.deadline = ticks_add(now, self.unit * (3 if self.pattern[0] == '-' else 1))
+        self.pattern = self.pattern[1:]
+
+# DL2DBG 0.976 alphabet, plus automatic character and word boundaries.
+DECODE = {pattern: letter for letter, pattern in MORSE.items()}
+DECODE.update({'-....-':'-', '.--.-.':'@', '-.-.-':'KA', '.-.-.':'AR', '...-.-':'SK'})
+
+class PaddleDecoder:
+    def __init__(self, unit, emit):
+        self.verbose = False
+        self.emit = emit
+        self.unit = unit
+        self.letter_ms = round(1.9 * unit)
+        self.word_ms = round(4.9 * unit)
+        self.last = None
+        self.pattern = ''
+
+    def begin(self, now, symbol):
+        self.poll(now)
+        self.last = None
+        if len(self.pattern) < 7:
+            self.pattern += symbol
+
+    def end(self, now):
+        self.last = now
+        self.letter_ms = round(1.9 * self.unit)
+        self.word_ms = round(4.9 * self.unit)
+
+    def poll(self, now):
+        if self.last is None:
+            return
+        gap = ticks_diff(now, self.last)
+        if gap >= self.letter_ms and self.pattern:
+            self.emit(DECODE.get(self.pattern, '(' + self.pattern + '&)' if self.verbose else '&'))
+            self.pattern = ''
+        if gap >= self.word_ms:
+            self.emit(' ')
+            self.last = None
+
+def pause_unit(timing):
+    return max(1200 / timing.wpm_t, timing.pdit_time())
+
+def sync_speed(player, timing, decoder):
+    target = player.local
+    if target == timing.wpm_t:
+        return False
+    timing.set_wpm(target)
+    decoder.unit = pause_unit(timing)
+    return True
+
+class LocalSpeed:
+    """GPIO14 cycles through CQ, WPM and normal operation."""
+    def __init__(self, memories=()):
+        self.texts = [x.strip().upper() for x in memories if isinstance(x,str) and x.strip()]
+        self.index = 0
+        self.cq = self.launch = False
+        self.released = None
+        self.edit = self.block = self.held = False
+        self.raw = self.stable = self.armed = False
+        self.since = 0
+
+    def update(self, now, touch, dit, dah, idle, player):
+        if touch != self.raw:
+            self.raw = touch
+            self.since = now
+        allowed = idle and not player.busy
+        if not allowed:
+            self.armed = False
+        if (self.edit or self.cq) and (ticks_diff(now,self.last) >= 10000):
+            self.cq = self.edit = self.launch = False
+            self.block = dit or dah
+        if self.raw != self.stable and ticks_diff(now,self.since) >= 30:
+            self.stable = self.raw
+            if self.stable:
+                self.armed = allowed and not (dit or dah)
+            elif self.armed and allowed and not (dit or dah):
+                if self.edit:
+                    self.edit = False
+                elif self.cq or not self.texts:
+                    self.cq = False
+                    self.edit = True
+                else:
+                    self.cq = True
+                self.launch = False
+                self.last = now
+                self.armed = False
+        if self.cq:
+            if dit or dah:
+                self.released = None
+                if not self.held:
+                    self.last = now
+                    if dah and not dit:
+                        self.index = (self.index + 1) % len(self.texts)
+                    self.launch = dit and not dah
+                if dah:
+                    self.launch = False
+            elif self.launch:
+                if self.released is None:
+                    self.released = now
+                elif ticks_diff(now,self.released) >= 35:
+                    self.cq = self.launch = False
+                    player.queue = list(self.preview())
+        if self.edit and (dit or dah) and not self.held:
+            self.last = now
+            player.local = max(10,min(50,player.local + int(dah) - int(dit)))
+        self.held = dit or dah
+        if not self.held:
+            self.block = False
+        return self.cq or self.edit or self.block
+
+    def preview(self):
+        return ''.join(c if c in MORSE or c == ' ' else '?' for c in self.texts[self.index])
+
+class ModeCommand:
+    """Local GPIO27 command menu. No changes to the saved configuration."""
+    def __init__(self, pad, player, ticker, sound=None, timing=None):
+        self.tx = TxGate(None)
+        self.tune = self.carrier = self.tune_ready = False
+        self.audible = True
+        self.feedback = False
+        self.timing = timing
+        self.sound = sound
+        self.adjust = self.query = self.held = False
+        self.until = None
+        self.pad, self.player, self.ticker = pad, player, ticker
+        self.raw = self.stable = self.armed = self.active = False
+        self.since = self.last = 0
+        self.label = ''
+
+    def overview(self):
+        r = round(self.timing.get_ratio()*10)
+        return ('%s W%d %s' % ('B' if self.pad.iambic_mode==16 else 'A', self.player.local,self.tx.status()),
+                'F%d V%d O%d D%d' % (self.sound.tonfreq(),self.sound.cwvolum//200,int(self.audible),int(self.pad.decoder.verbose)),
+                'L%d R%d.%d' % (self.timing.get_weighting(),r//10,r%10))
+
+    def frequency(self, now, dit, dah):
+        if self.until is not None and ticks_diff(now,self.until) >= 0:
+            self.sound.tone(False)
+            self.until = None
+        if not self.adjust:
+            return False
+        if (dit or dah) and not self.held and dit != dah:
+            self.last = now
+            step = 1 if dah else -1
+            duration = 120
+            if self.adjust == 'W':
+                self.player.local = max(10,min(50,self.player.local + step))
+                sync_speed(self.player,self.timing,self.pad.decoder)
+                self.label = 'W %d WPM' % self.player.local
+                duration = round(self.timing.dit_time())
+            elif self.adjust == 'R':
+                tenths = max(13,min(60,round(self.timing.get_ratio()*10)+step))
+                self.timing.set_ratio(tenths/10)
+                self.pad.decoder.unit = pause_unit(self.timing)
+                self.label = 'R %d.%d' % (tenths//10,tenths%10)
+                duration = round(self.timing.dit_time() * (self.timing.get_ratio() if dah else 1))
+            elif self.adjust == 'L':
+                value = min(90, max(10, self.timing.get_weighting() + step))
+                self.timing.set_weighting(value)
+                self.pad.decoder.unit = pause_unit(self.timing)
+                self.label = 'L %d%%' % value
+                duration = round(self.timing.dit_time() * (self.timing.get_ratio() if dah else 1))
+            elif self.adjust == 'V':
+                level = max(0,min(30,self.sound.cwvolum // 200 + step))
+                self.sound.volume(level * 200)
+                self.label = 'V %d/30' % level
+            else:
+                hz = max(200,min(1500,self.sound.tonfreq() + 10 * step))
+                self.sound.set_tonfreq(hz)
+                self.label = 'F %d Hz' % hz
+            self.ticker.dirty = True
+            self.sound.tone(True)
+            self.until = ticks_add(now, duration)
+        self.held = dit or dah
+        return True
+
+    def tune_step(self,now,dit,dah,cancel):
+        if not self.tune:
+            return False
+        if cancel or not self.tx.enabled or (self.carrier and ticks_diff(now,self.until_tx)>=0):
+            self.close()
+            return True
+        if dit:
+            self.tx.drive(False)
+            self.sound.tone(False)
+            self.carrier = self.tune_ready = False
+            self.label = 'T OFF DAH=start'
+            self.ticker.dirty = True
+        elif not dah:
+            self.tune_ready = True
+        elif self.tune_ready and not self.carrier:
+            self.until_tx = ticks_add(now,5000)
+            self.carrier = True
+            self.label = 'T ON DIT=stop'
+            self.ticker.dirty = True
+            self.sound.tone(True)
+        return True
+
+    def close(self):
+        if self.tune:
+            self.tx.drive(False)
+            self.sound.tone(False)
+            self.tune = self.carrier = self.tune_ready = False
+        if self.until is not None:
+            self.sound.tone(False)
+            self.until = None
+        self.adjust = self.query = self.held = False
+        self.feedback = True
+        self.active = False
+        self.label = ''
+        self.ticker.dirty = True
+        self.pad.decoder.pattern = ''
+        self.pad.decoder.last = None
+
+    def update(self, now, touch, free):
+        if self.active and (ticks_diff(now,self.last)>=10000):
+            self.close()
+        allowed = free and not self.player.busy and not self.player.queue
+        if not allowed:
+            self.armed = False
+        if self.raw != touch:
+            self.raw = touch
+            self.since = now
+        if self.stable == self.raw or ticks_diff(now,self.since)<30:
+            return
+        self.stable = self.raw
+        if self.stable:
+            self.armed = allowed
+        elif self.armed and allowed:
+            self.armed = False
+            if self.active:
+                self.close()
+            else:
+                self.active = True
+                self.label = 'ABMFVLRWHOD/SITX'
+                self.last = now
+                self.pad.decoder.last = None
+                self.ticker.dirty = True
+
+    def emit(self, text):
+        if not self.active:
+            self.ticker.emit(text)
+            return
+        if text == ' ':
+            return
+        if text == '?':
+            self.query = True
+            self.label = '? M F V L R W OD'
+            self.ticker.dirty = True
+            return
+        if text == 'S' and not self.query:
+            self.close()
+            try:
+                ok = self.settings.save(dict(wpm=self.player.local,
+                    iambic_mode=self.pad.iambic_mode, ratio=self.timing.get_ratio(),
+                    weighting=self.timing.get_weighting(), sidetone_freq=self.sound.tonfreq(),
+                    sidetone_volume=self.sound.cwvolum//200, sidetone_enable=int(self.audible),
+                    decoder_enable=int(self.pad.decoder.verbose)))
+            except (OSError,ValueError,TypeError,MemoryError):
+                ok = False
+            self.label = 'SAVE OK' if ok else 'SAVE ERROR'
+            self.player.queue = list('OK' if ok else 'ERR')
+            return
+        if text == 'I':
+            if not self.query:
+                if self.tx.enabled:
+                    self.tx.disable()
+                else:
+                    self.tx.enabled=True
+            self.close()
+            self.label=self.tx.status()
+            self.player.queue=list('ON' if self.tx.enabled else 'OFF')
+            return
+        if text == 'T' and not self.query:
+            if self.tx.enabled:
+                self.tune=True
+                self.label='T OFF DAH=start'
+            else:
+                self.close()
+                self.label='TX OFF'
+            self.ticker.dirty=True
+            return
+        if text == 'W':
+            if self.query:
+                self.close()
+                self.player.queue = list(str(self.player.local))
+            else:
+                self.adjust = text
+            self.label = 'W %d WPM' % self.player.local
+            self.ticker.dirty = True
+            return
+        if text in ('O','D'):
+            if text == 'O':
+                if not self.query:
+                    self.audible = not self.audible
+                value = self.audible
+            else:
+                if not self.query:
+                    self.pad.decoder.verbose = not self.pad.decoder.verbose
+                value = self.pad.decoder.verbose
+            self.close()
+            word = 'ON' if value else 'OFF'
+            self.label = text + ' ' + word
+            self.player.queue = list(word)
+            return
+        if text == '/' and not self.query:
+            self.close()
+            self.label = '/'
+            return
+        if text == 'H' and not self.query:
+            self.timing.set_weighting(50)
+            self.timing.set_ratio(3.0)
+            self.pad.decoder.unit = pause_unit(self.timing)
+            self.close()
+            self.label = 'L 50%  R 3.0'
+            self.player.queue = list('OK')
+            return
+        if text == 'R':
+            tenths = round(self.timing.get_ratio()*10)
+            value = '%d.%d' % (tenths//10,tenths%10)
+            if self.query:
+                self.close()
+                self.player.queue = list(value)
+            else:
+                self.adjust = text
+            self.label = 'R ' + value
+            self.ticker.dirty = True
+            return
+        if text == 'L':
+            value = self.timing.get_weighting()
+            if self.query:
+                self.close()
+                self.player.queue = list(str(value))
+            else:
+                self.adjust = text
+            self.label = 'L %d%%' % value
+            self.ticker.dirty = True
+            return
+        if text in ('F','V'):
+            value = self.sound.tonfreq() if text == 'F' else self.sound.cwvolum // 200
+            if self.query:
+                self.close()
+                self.player.queue = list(str(value))
+            else:
+                self.adjust = text
+            self.label = ('F %d Hz' if text == 'F' else 'V %d/30') % value
+            self.ticker.dirty = True
+            return
+        if self.query and text not in ('M','X'):
+            return
+        if text == 'X':
+            self.close()
+            return
+        if text in ('A','B','M'):
+            if text != 'M':
+                self.pad.iambic_mode = 16 if text == 'B' else 0
+            mode = 'B' if self.pad.iambic_mode == 16 else 'A'
+            self.close()
+            self.label = 'IAMBIC ' + mode
+            self.player.queue = [mode]
+        else:
+            self.label = '? M' if text == '?' else 'M A B F V L R X'
+            self.ticker.dirty = True
+
+class Settings:
+    paths = ('wk_settings_a.json','wk_settings_b.json')
+    limits = {'wpm':(10,50),'ratio':(1.3,6),'weighting':(10,90),
+              'sidetone_freq':(200,1500),'sidetone_volume':(0,30),
+              'sidetone_enable':(0,1),'decoder_enable':(0,1),'iambic_mode':(0,16)}
+
+    def __init__(self,json):
+        self.json=json
+
+    def valid(self,values):
+        if not isinstance(values,dict) or len(values)!=len(self.limits):
+            return False
+        for k in self.limits:
+            v=values.get(k)
+            lo,hi=self.limits[k]
+            if not (isinstance(v,int) or (k=='ratio' and isinstance(v,float))):
+                return False
+            if not lo<=v<=hi:
+                return False
+        return values['iambic_mode'] in (0,16)
+
+    def read(self,index):
+        try:
+            with open(self.paths[index]) as f:
+                item=self.json.load(f)
+            if isinstance(item,list) and len(item)==2 and type(item[0])==int and item[0]>0 and self.valid(item[1]):
+                return item
+        except (OSError,ValueError,TypeError):
+            pass
+        return [0,{}]
+
+    def latest(self):
+        a,b=self.read(0),self.read(1)
+        return (a,1) if a[0]>b[0] else (b,0)
+
+    def save(self,values):
+        if not self.valid(values):
+            return False
+        previous,index=self.latest()
+        if previous[1]==values:
+            return True
+        item=[previous[0]+1,values]
+        with open(self.paths[index],'w') as f:
+            self.json.dump(item,f)
+        return self.read(index)==item
+
+class TxGate:
+    """Active-high optocoupler. The output pin starts low."""
+    def __init__(self,pin):
+        self.pin=pin
+        self.enabled=self.high=False
+
+    def disable(self):
+        self.enabled=False
+        self.drive(False)
+
+    def drive(self,requested):
+        state=bool(self.enabled and requested)
+        if state!=self.high:
+            self.pin.value(int(state))
+            self.high=state
+
+    def status(self):
+        return 'TX ON' if self.enabled else 'TX OFF'
+
+import sys, time, machine, ujson, ssd1306
+from machine import Pin, TouchPad, PWM
+lock = Pin(4, Pin.OUT, value=0)
+with open("json_iambic.json") as f:
+    cfg = ujson.loads(ujson.load(f))
+settings = Settings(ujson)
+cfg.update(settings.latest()[0][1])
 #
 # Copyright (C) 2022 dl2dbg
 #
@@ -32,574 +507,6 @@ VERSION = "0.967 13.1.24" # ticker change to scolling display
 #
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-
-from machine import Pin, Timer, PWM, ADC, I2C
-import network, usocket, utime, ntptime
-import ssd1306
-import writer
-# import framebuf
-import freesans20  # FreeSans Font
-
-import machine
-
-from machine import TouchPad
-
-from time import sleep
-import esp32
-import ubluetooth
-
-import utime  # utime is the micropython brother of time
-import time
-import ujson
-
- 
-class Ticker():
-    def __init__(self):
-        self.basis_string = ""
-    def clear_buffer(self):
-        self.basis_string = ""
-        
-    def fifo_buffer(self, txt):
-        self.basis_string = self.basis_string + str(txt)
-
-        # Länge auf 10 Zeichen begrenzen, indem am Anfang abgeschnitten wird
-        if len(self.basis_string) >= 45:
-            self.basis_string = self.basis_string[-45:]
-         
-        return self.basis_string
-
-        
-
-class ESP32_BLE():
-    def __init__(self, name):
-        # Create internal objects for the onboard LED
-        # blinking when no BLE device is connected
-        # stable ON when connected
-        self.led = Pin(2, Pin.OUT)
-        self.timer1 = Timer(0)
-
-        self.name = name
-        self.ble = ubluetooth.BLE()
-        self.ble.active(True)
-        self.disconnected()
-        self.ble.irq(self.ble_irq)
-        self.register()
-        self.advertiser()
-
-    def connected(self):
-        global is_ble_connected
-        is_ble_connected = True
-        self.led.value(1)
-        self.timer1.deinit()
-
-    def disconnected(self):
-        global is_ble_connected
-        is_ble_connected = False
-        self.timer1.init(period=100, mode=Timer.PERIODIC, callback=lambda t: self.led.value(not self.led.value()))
-
-    def ble_irq(self, event, data):
-        global ble_msg
-
-        if event == 1:  # _IRQ_CENTRAL_CONNECT:
-            # A central has connected to this peripheral
-            self.connected()
-            print("connect")
-
-        elif event == 2:  # _IRQ_CENTRAL_DISCONNECT:
-            # A central has disconnected from this peripheral.
-            self.advertiser()
-            self.disconnected()
-            print("disconnectec")
-
-        elif event == 3:  # _IRQ_GATTS_WRITE:
-            # A client has written to this characteristic or descriptor.
-            buffer = self.ble.gatts_read(self.rx)
-            ble_msg = buffer.decode('UTF-8').strip()
-            print("read")
-            print(ble_msg)
-
-    def register(self):
-        # Nordic UART Service (NUS)
-        NUS_UUID = '6E400001-B5A3-F393-E0A9-E50E24DCCA9E'
-        RX_UUID = '6E400002-B5A3-F393-E0A9-E50E24DCCA9E'
-        TX_UUID = '6E400003-B5A3-F393-E0A9-E50E24DCCA9E'
-
-        BLE_NUS = ubluetooth.UUID(NUS_UUID)
-        BLE_RX = (ubluetooth.UUID(RX_UUID), ubluetooth.FLAG_WRITE)
-        BLE_TX = (ubluetooth.UUID(TX_UUID), ubluetooth.FLAG_NOTIFY)
-
-        BLE_UART = (BLE_NUS, (BLE_TX, BLE_RX,))
-        SERVICES = (BLE_UART,)
-        ((self.tx, self.rx,),) = self.ble.gatts_register_services(SERVICES)
-        
-
-        
-    def send(self, data):
-        if is_ble_connected:
-            self.ble.gatts_notify(0, self.tx, data + '\n')
-
-    def advertiser(self):
-        name = bytes(self.name, 'UTF-8')
-        adv_data = self.ble.gap_advertise(100, bytearray('\x02\x01\x02', 'utf-8') + bytearray((len(name) + 1, 0x09),
-                                                                                              'utf-8') + name)
-        self.ble.gap_advertise(100, adv_data)
-
-        print(adv_data)
-        print("\r\n")
-        # adv_data
-        # raw: 0x02010209094553503332424C45
-        # b'\x02\x01\x02\t\tESP32BLE'
-        #
-        # 0x02 - General discoverable mode
-        # 0x01 - AD Type = 0x01
-        # 0x02 - value = 0x02
-
-        # https://jimmywongiot.com/2019/08/13/advertising-payload-format-on-ble/
-        # https://docs.silabs.com/bluetooth/latest/general/adv-and-scanning/bluetooth-adv-data-basics
-
-
-class ESP32_BLE_pass():
-    def __init__(self, name):
-        pass
-
-    def send(self, data):
-        pass
-
-
-##################################################
-class CONSOLE_Print():
-    # only pint on console
-
-    def print_smal(self, data, inv):
-        if inv != 0:
-            print(f'\033[31m')  # print invers "red"
-        print(data)
-        if inv != 0:
-            print(f'\033[0m')
-
-    def print_big(self, data, inv):
-        if inv != 0:
-            print(f'\033[31m')
-        print(data)
-        if inv != 0:
-            print(f'\033[0m')
-
-    def print_dark(self):  # dark display
-        pass
-    
-    def print_ticker_oled(self,txt,inv):
-    
-        pass
-    
-    def print_ticker_no_oled(self, data, inv):
-        if inv != 0:
-            print(f'\033[31m')  # print invers "red"
-        print(data)
-        #ble.send(data)
-        if inv != 0:
-            print(f'\033[0m')
-
-
-##################################################
-class OLED_Print():
-    def __init__(self):
-
-        i2c = machine.I2C(1, scl=machine.Pin(18), sda=machine.Pin(19), freq=400000)  # esp32
-
-        oled_width = 128
-        oled_height = 32
-        self.oled = ssd1306.SSD1306_I2C(oled_width, oled_height, i2c)
-        self.oled.rotate(0)
-
-    def print_smal(self, data, inv):
-        if inv != 0:
-            print(f'\033[31m')  # print invers "red"
-        print(data)
-        ble.send(data)
-        self.oled.fill(0)
-        self.oled.invert(inv)
-        self.oled.text(data, 0, 0)
-        self.oled.show()
-        if inv != 0:
-            print(f'\033[0m')
-
-    def print_dark(self):  # dark display
-        self.oled.fill(0)
-        self.oled.show()
-
-    def print_big(self, data, inv):
-        if inv != 0:
-            print(f'\033[31m')
-        print(data)
-        ble.send(data)
-        self.oled.fill(0)
-        self.oled.invert(inv)
-        # oled.text("test",5,5)
-        font_writer = writer.Writer(self.oled, freesans20, False)
-        font_writer.set_textpos(5, 20)
-        font_writer.printstring(data)
-        self.oled.show()
-        if inv != 0:
-            print(f'\033[0m')
-            
-    def print_ticker_oled_old(self,txt,inv):
-    
-        self.oled.fill(0)  # Lösche den Bildschirm
-        self.oled.rotate(0)
-        self.oled.invert(inv)
-        self.oled.text(tik.fifo_buffer(txt) ,1,1)
-        self.oled.show()
-   
-    def print_ticker_oled(self,txt,inv):
-        buffer = tik.fifo_buffer(txt)
-        
-        characters_per_line = 15
-        # Berechne die Anzahl der Zeilen basierend auf der Buffergröße
-        num_lines = (len(buffer) - 1) // characters_per_line + 1
-    
-        self.oled.fill(0)  # Lösche den Bildschirm
-        self.oled.rotate(0)
-        for i in range(num_lines):
-            start_index = i * characters_per_line
-            end_index = (i + 1) * characters_per_line
-            line_content = buffer[start_index:end_index]
-                         
-            self.oled.text(line_content ,1,i*10)
-            
-        self.oled.show()
-        
-    
-    def print_ticker_no_oled(self, data, inv):
-        if inv != 0:
-            print(f'\033[31m')  # print invers "red"
-        print(data)
-        ble.send(data)
-        if inv != 0:
-            print(f'\033[0m')
-    
-
-
-##################################################
-class BLE_Print():
-    def print_smal(self, data, inv):
-        if inv != 0:
-            print(f'\033[31m')  # print invers "red"
-        print(data)
-        ble.send(data)
-        if inv != 0:
-            print(f'\033[0m')
-
-    def print_big(self, data, inv):
-        if inv != 0:
-            print(f'\033[31m')  # print invers "red"
-        print(data)
-        ble.send(data)
-        if inv != 0:
-            print(f'\033[0m')
-
-    def print_dark(self):  # dark display
-        pass
-
-    def print_ticker_oled(self,txt,inv):
-    
-        pass
-    
-    def print_ticker_no_oled(self, data, inv):
-        if inv != 0:
-            print(f'\033[31m')  # print invers "red"
-        print(data)
-        ble.send(data)
-        if inv != 0:
-            print(f'\033[0m')
-
-#
-
-
-# xiaoKey - a computer connected iambic keyer
-# Copyright 2022 Mark Woodworth (AC9YW)
-# https://github.com/MarkWoodworth/xiaokey/blob/master/code/code.py
-
-# setup encode and decode
-encodings = {}
-
-
-def encode(char):
-    global encodings
-    if char in encodings:
-        return encodings[char]
-    elif char.lower() in encodings:
-        return encodings[char.lower()]
-    else:
-        return ''
-
-
-decodings = {}
-
-
-def decode(char,verbose):
-    global decodings
-    if char in decodings:
-        return decodings[char]
-    else:
-        if verbose:
-            return '(' + char + '?)'
-        else:
-            return '?'
-    
-
-
-def MAP(pattern, letter):
-    decodings[pattern] = letter
-    encodings[letter] = pattern
-
-
-MAP('.-', 'a');
-MAP('-...', 'b');
-MAP('-.-.', 'c');
-MAP('-..', 'd');
-MAP('.', 'e')
-MAP('..-.', 'f');
-MAP('--.', 'g');
-MAP('....', 'h');
-MAP('..', 'i');
-MAP('.---', 'j')
-MAP('-.-', 'k');
-MAP('.-..', 'l');
-MAP('--', 'm');
-MAP('-.', 'n');
-MAP('---', 'o')
-MAP('.--.', 'p');
-MAP('--.-', 'q');
-MAP('.-.', 'r');
-MAP('...', 's');
-MAP('-', 't')
-MAP('..-', 'u');
-MAP('...-', 'v');
-MAP('.--', 'w');
-MAP('-..-', 'x');
-MAP('-.--', 'y')
-MAP('--..', 'z')
-
-MAP('.----', '1');
-MAP('..---', '2');
-MAP('...--', '3');
-MAP('....-', '4');
-MAP('.....', '5')
-MAP('-....', '6');
-MAP('--...', '7');
-MAP('---..', '8');
-MAP('----.', '9');
-MAP('-----', '0')
-
-MAP('.-.-.-', '.')  # period
-MAP('--..--', ',')  # comma
-MAP('..--..', '?')  # question mark
-MAP('-...-', '=')  # equals, also /BT separator
-MAP('-....-', '-')  # hyphen
-MAP('-..-.', '/')  # forward slash
-MAP('.--.-.', '@')  # at sign
-MAP('-.-.-', 'KA')  # Spruchanfang
-MAP('.-.-.', 'AR')  # Spruchende
-MAP('...-.-', 'SK')  # Verkehrende
-
-
-class watch_ideal():
-    '''
-    20.11.2022 watch ideal time
-    '''
-
-    def __init__(self):
-        self.ideal_start = time.time()
-
-    def update(self):
-        self.ideal_start = time.time()
-
-    def diff(self):
-        return (time.time() - self.ideal_start)
-
-
-class tx_opt():
-    '''
-    3.3.2022
-    simple pin on/off for tx optocopler
-    #
-    '''
-
-    def __init__(self, tx_pin):
-        self.tx_opt_pin = Pin(tx_pin, Pin.OUT)
-        self.on_off = 1
-
-    def on(self):
-        self.on_off = 1
-
-    def off(self):
-        self.on_off = 0
-
-    def send(self, state):
-        if self.on_off == 1:
-            self.tx_opt_pin.value(state)
-
-
-class command_button():
-    '''
-    6.3.2022 button for Command request
-    7.8.2022 touch key
-    '''
-
-    def __init__(self, tcommand, twpm, led1, led2):
-
-        self.led1 = Pin(led1, Pin.OUT)
-        self.led2 = Pin(led2, Pin.OUT)
-
-        self.button_save = 0
-        self.button_short_command_save = 1
-        self.btimer = 0  # timer for debounce
-        self.comannd_state = 1  # im keyer mode
-
-        self.threshold_key_command = 201  # hard codet not im json file
-
-        self.state = 0
-
-        self.touchcommand = TouchPad(Pin(tcommand))
-        self.touchwpm = TouchPad(Pin(twpm))
-
-    #
-    #         self.save_tfreq =  cwt.tonfreq()
-    #         self.ton_freq_command = cwt.tonfreq_command()
-
-    def state_key_command(self):
-
-        try:
-            self.touch_val = self.touchcommand.read()
-        # ggf. Fehler abfangen
-        except ValueError:
-
-            return (1)
-
-        if (self.touch_val <= self.threshold_key_command):
-            return (0)
-        return (1)
-
-    def state_key_short_command(self):
-
-        try:
-            self.touch_val1 = self.touchwpm.read()
-
-        except ValueError:
-
-            return (1)
-
-        if (self.touch_val1 <= self.threshold_key_command):
-            return (0)
-        return (1)
-
-    def button_press(self):
-
-        return (self.state_key_command())
-
-    def button_command_off(self):
-
-        # command and short command zurüchstezen auf 0
-        self.comannd_state = 0
-        self.short_c_state = 0  # short comannd state
-
-        self.led1(self.comannd_state)
-        self.led2(self.comannd_state)
-
-        iambic.char = ""  # variablem zurücksetzen
-        iambic.word = ""
-
-        self.transmit_tune = 0  # dem tunemode sauber ausschalten
-        cw(0)
-        
-        if iambic.tx_enable:
-                            txopt.on()
-        
-
-    def button_state(self):
-
-        if self.state_key_command() == 0 and self.button_save == 1:  # 1 0 ->button is press
-            # utime.ticks_ms()
-            # self.btimer  = utime.ticks_ms()
-            self.button_save = 0
-
-        elif self.state_key_command() == 1 and self.button_save == 0:  # 0 0 ->button IS press
-            # elif self.state_key_command() == 1 and self.button_save == 0 and utime.ticks_ms() > self.btimer + 10 : #0 0 ->button IS press
-            self.button_save = 1
-
-            self.led1(not self.comannd_state)
-
-            self.comannd_state = not self.comannd_state
-            oe.print_smal("Command:" + str(self.comannd_state), self.comannd_state)
-            beep(".")
-
-            if not self.comannd_state:
-                self.button_command_off()
-
-            if self.comannd_state:
-                # in command mode immer ton on
-
-                cwt.set2cton()  # set command tone
-                cwt.onoff(True)
-                txopt.off()
-            else:
-                cwt.set2ton()  # set side tone
-                cwt.onoff(iambic.sidetone_enable)
-                txopt.on()
-                print("tx_en:", iambic.tx_enable)
-            if iambic.tx_enable:
-                            txopt.on()
-
-        return (self.button_save)
-
-    def button_state_short_command(self):  # 24.11.23 new code
-        max_sate = 2  # in use (0,1,2)
-
-        # 1/0 wechsel der Taste abfragebń
-        if self.state_key_short_command() == 0 and self.button_short_command_save == 1:  # 1 0 ->button is press
-            self.button_short_command_save = 0
-
-        elif self.state_key_short_command() == 1 and self.button_short_command_save == 0:  # 0 0 ->button IS press
-            self.button_short_command_save = 1
-            print("WPM press 0")
-
-            # taste wurde gedrückt abhängig vom state aktion veranlassen
-
-            if self.short_c_state == max_sate:
-                self.short_c_state = 0
-            self.short_c_state += 1
-
-            if self.short_c_state == 1:
-                oe.print_big("cq text...", 1)
-                cb.comannd_state = 1
-
-            elif self.short_c_state == 2:
-                cw_time.set_wpm(iambic.wpm)
-                oe.print_big("WPM:  " + str(iambic.wpm), 1)
-                cb.comannd_state = 1
-
-            elif self.short_c_state == 3:
-                oe.print_big("state 3", 1)
-            elif self.short_c_state == 3:
-                oe.print_big("state 3", 1)
-
-
-class watch_ideal():
-    '''
-    20.11.2022 watch ideal time
-    # clear display when ideal
-    '''
-
-    def __init__(self):
-        self.ideal_start = time.time()
-
-    def update(self):
-        self.ideal_start = time.time()
-
-    def diff(self):
-        return time.time() - self.ideal_start
-
 
 class cw_sound():
     '''
@@ -635,16 +542,16 @@ class cw_sound():
         return self.Ton_freq_command
 
     def volume(self, volume):
-        print("set volume")
+        pass
         self.cwvolum = volume
 
     def tone(self, on):
-        if self.on_off == 1:
+        if self.on_off == 1 or not on:
             if on:
                 self.set2ton()
                 self.pwm_ton.duty_u16(self.cwvolum)
             else:
-                self.pwm_ton.duty_u16(1)
+                self.pwm_ton.duty_u16(0)
 
     def tonec(self, on):  # command
 
@@ -652,20 +559,10 @@ class cw_sound():
             self.set2cton()
             self.pwm_ton.duty_u16(self.cwvolum)
         else:
-            self.pwm_ton.duty_u16(1)
+            self.pwm_ton.duty_u16(0)
 
     def onoff(self, state):
         self.on_off = state
-
-
-def cw(state):
-    cwt.tone(state)  # Beep and TX
-
-    txopt.send(state)
-
-
-def cw_beep(state):  # only Beep
-    cwt.tonec(state)
 
 
 class cw_timing(): # cw timing wird als eigene classe verwaltet, kann daher auch ohne IAMBIC class eingesetzt werden
@@ -736,43 +633,7 @@ class cw_timing(): # cw timing wird als eigene classe verwaltet, kann daher auch
         
 
 
-# decode iambic b paddles
 class Iambic:
-    """
-Command
-a -> Iambic Mode A
-b -> Iambic Mode B
-m -> request Iambic Mode A/B
-
-? -> request value of ...
-/ -> schow value all
-
-i -> TX_opt enable(on) disable(off)
-
-o -> Sidetone toggle (on) (off)
-
- 
-c -> clock show time or uptime
-d -> decoder help info  toggle (on) (off) (-.-.--.-?) or ?
-
-f -> adjust sidetone frequenz
-v -> adjust sidetone volume 1-100
-
-w -> adjust WPM (Word per minute)
-r -> adjust ratio  controll r ratio dit/da
-l -> adjust weighting  controll dit high low time
-h -> Set weighting and dah to dit ratio to defaults
-
-t -> tune mode, end with command mode
-s -> save parameter to  file
-
-x -> exit Command mode
-
-
-
-
-"""
-
     def __init__(self, tdit, tdah):
 
         # self.touchdit=TouchPad(Pin(32))
@@ -780,11 +641,16 @@ x -> exit Command mode
 
         self.touchdit = TouchPad(Pin(tdit))
         self.touchdah = TouchPad(Pin(tdah))
+        
+        self.pin_dit = Pin(0, Pin.IN,Pin.PULL_UP)  # Digitaler Pin für DIT
+        self.pin_dah = Pin(2, Pin.IN,Pin.PULL_UP)  # Digitaler Pin für DAH
 
         self.dit = False;
         self.dah = False
-        self.ktimer = 0
-        self.ktimer_end = 0
+        #self.ktimer = 0
+        self.ktimer = time.ticks_add(time.ticks_ms(), 0)
+        #self.ktimer_end = 0
+        self.ktimer_end = time.ticks_add(time.ticks_ms(), 0)
 
         self.in_char = True
         self.in_word = True
@@ -809,181 +675,32 @@ x -> exit Command mode
         # self.iambic_mode  = 0x10     # 0 for Iambic A, 1 for Iambic B
         self.LOW = 0
         self.HIGH = 1
-
-        self.tune = 0  # transmit
-        self.transmit_tune = 0
-
-        self.adj_sidetone = 0
-        self.adj_wpm = 0
-
-        self.adj_sidetone_volume = 0 # def for state machine   
-        self.adj_ratio = 0
-        self.adj_weighting = 0
-        
-
-        # this variable are default an will be overwrite with the json file
-        #
-        self.iambic_mode = 0x10  # 0 for Iambic A, 1 for Iambic B
-        self.wpm = 18
-        self.ratio = 3.0 # ration dit/dah
-        self.weighting = 50 
-        
-        self.cq = 0
-        # self.cq_liste =["","cq cq de dl2dbg dl2dbg bk","dl2dbg","cq cq test dl2dbg","cq","uli","cq cq"]
-        self.cq_liste = ["", "", "", "", "", "", ""]
-
-        self.tx_enable = 0
-        self.decoder_enable = 0
-       
-        self.sidetone_enable = 1
-        self.sidetone_freq = 700  #
-        self.sidetone_volume = 10  # range 1,100 * 200 -> 2000 #30000 laut
-        self.threshold_key = 200  # threshold of the touch key
-        #
-        self.request = 0  # request of parameters
-
-        # --------------
-
-        self.iambic_data = {}  # create date store
-        self.read_jsondata()
-        self.init_iambic_data()
-        print("..read button  and from json-file")
-
-        self.wpm = self.iambic_data["wpm"]
-        self.ratio = self.iambic_data["ratio"]
-        self.weighting = self.iambic_data["weighting"]
-        
-        
-        
-        cw_time.set_wpm(self.wpm) # class timing setzen
-        cw_time.set_ratio(self.ratio)
-        cw_time.set_weighting(self.weighting)
-
-        if cb.button_press() == 0:  # not press "0" -> json date read,and init, if "0" use factory setting
-            print("**** default data")
-            # self.read_jsondata()
-            self.init_iambic_data()
-
-    def set_data(self, key, value):
-        # self.iambic_data
-        self.key = key
-        self.value = value
-        self.iambic_data[self.key] = self.value
-
-    #    print ('setting',menu_data)
-
-    def write_data2file(self):
-        # self.iambic_data
-        self.json_string = ujson.dumps(self.iambic_data)
-
-        with open('json_iambic.json', 'w') as outfile:
-            ujson.dump(self.json_string, outfile)
-
-    def read_jsondata(self):
-        print(">> read json")
-        with open('json_iambic.json') as json_file:
-            self.data = ujson.load(json_file)
-
-        self.iambic_data = ujson.loads(self.data)
-
-    def write_jsondata(self):  # write new json file
-        print("write_jsondata")
-        self.set_data("iambic_mode", self.iambic_mode)  # transmit
-        self.set_data("wpm", self.wpm)
-        self.set_data("ratio", self.ratio)
-        self.set_data("weighting", self.weighting)
-        
-
-        self.set_data("sidetone_enable", self.sidetone_enable)
-        self.set_data("sidetone_freq", self.sidetone_freq)
-        self.set_data("sidetone_volume", self.sidetone_volume)
-
-        self.set_data("tx_enamble", self.tx_enable)
-        self.set_data("decoder_enable", self.decoder_enable)
-      
-
-        self.set_data("threshold_key", self.threshold_key)
-
-        self.set_data("cq_txt_liste", self.cq_liste)
-
-        self.write_data2file()
-
-    def print_parameter(self):  # write new json file
-
-        oe.print_smal("---Parameter", 0)
-        oe.print_smal(VERSION, 0)
-        oe.print_smal("iambic_mode     :" + str(self.iambic_mode), 0)  # transmit
-        oe.print_smal("wpm             :" + str(self.wpm), 0)
-        oe.print_smal("ratio           :" + str(self.ratio), 0)
-        oe.print_smal("weighting       :" + str(self.weighting), 0)
-
-        oe.print_smal("sidetone_enable :" + str(self.sidetone_enable), 0)
-        oe.print_smal("sidetone_freq   :" + str(self.sidetone_freq), 0)
-        oe.print_smal("sidetone_volume :" + str(self.sidetone_volume), 0)
-
-        oe.print_smal("tx_enamble      :" + str(self.tx_enable), 0)
-        oe.print_smal("decoder_enable  :" + str(self.decoder_enable), 0)
-        
-
-        oe.print_smal("threshold_key   :" + str(self.threshold_key), 0)
-        oe.print_smal("cq_txt_liste     :" + str(self.cq_liste), 0)
-
-        oe.print_smal("", 0)
-
-    def init_iambic_data(self):  # is only use at the begin to create new json file
-        print("init read")
-
-        self.iambic_mode = self.iambic_data["iambic_mode"]
-        self.wpm = self.iambic_data["wpm"]
-        self.ratio = self.iambic_data["ratio"]
-        self.weighting = self.iambic_data["weighting"]
-        
-
-        self.sidetone_enable = self.iambic_data["sidetone_enable"]
-        self.sidetone_freq = self.iambic_data["sidetone_freq"]
-        self.sidetone_volume = self.iambic_data["sidetone_volume"]
-
-        self.tx_enamble = self.iambic_data["tx_enamble"]
-       
-
-        self.threshold_key = self.iambic_data["threshold_key"]
-
-        self.cq_liste = self.iambic_data["cq_txt_liste"]
-
-        # set extern Parameter
-        cw_time.set_wpm(self.wpm)
-        cw_time.set_ratio(self.ratio)
-        cw_time.set_weighting(self.weighting)
-        
-        
-        
-        cwt.set_tonfreq(self.sidetone_freq)
-        cwt.volume(self.sidetone_volume * 200)
-
-        cwt.onoff(self.sidetone_enable)
-
-    # ---------------
+        self.threshold_key = cfg["threshold_key"]
+        self.iambic_mode = cfg["iambic_mode"]
+        self.char = ""
     def state_key_dit(self):
-
+        """Liest den Zustand von DIT, zuerst über Touch, dann über Digital-Pin."""
         try:
-            self.touch_val = self.touchdit.read()
-        # ggf. Fehler abfangen
+            self.touch_val = self.touchdit.read()  # Touch-Wert lesen
+            if self.touch_val <= self.threshold_key:
+                return self.LOW                    # Touch-Pin aktiv
         except ValueError:
-            return (self.HIGH)
+            pass                                   # Fehler ignorieren und Digital-Pin prüfen
 
-        if (self.touch_val <= self.threshold_key):
-            return (self.LOW)
+        # Fallback: Digital-Pin abfragen
+        return self.pin_dit.value()                # Wert des digitalen Pins zurückgeben
 
     def state_key_dah(self):
-
+        """Liest den Zustand von DAH, zuerst über Touch, dann über Digital-Pin."""
         try:
-            self.touch_val = self.touchdah.read()
-        # ggf. Fehler abfangen
+            self.touch_val = self.touchdah.read()  # Touch-Wert lesen
+            if self.touch_val <= self.threshold_key:
+                return self.LOW                    # Touch-Pin aktiv
         except ValueError:
-            return (self.HIGH)
+            pass                                   # Fehler ignorieren und Digital-Pin prüfen
 
-        if (self.touch_val <= self.threshold_key):
-            return (self.LOW)
+        # Fallback: Digital-Pin abfragen
+        return self.pin_dah.value()                # Wert des digitalen Pins zurückgeben
 
     def update_PaddleLatch(self):
 
@@ -992,468 +709,24 @@ x -> exit Command mode
         if (self.state_key_dah() == self.LOW):
             self.keyerControl |= self.DAH_L
 
-    def print_request(self, txt):
-        oe.print_big(txt, cb.comannd_state)
-        text2beep(txt)
-        self.char = ""
-
     def cycle(self):
-        # utime.sleep(0.3)
-        cb.button_state()  ## Comand button abfragen
-        cb.button_state_short_command()  ## Comand button WPM  abfragen
-
-        # clear display when ideal
-        if w_ideal.diff() >= 7 and cb.comannd_state == 0:
-            self.ktimer = 0
-            # 2.1.24 auf null setzen weil der timer overflow zuschlagen kann wenn man zulange nichts macht
-            # da der wert 0 ist wird beim nächtse aufruf time.ticks_ms() neu abgefragt und neu gesetzt. 
-            oe.print_dark()
-            w_ideal.update()
-
-        if cb.comannd_state == 1:  # "1" ->comand mode
-
-            if self.tune == 1:  # begin tune
-
-                self.keyerSate = self.IDLE
-
-                if self.state_key_dah() == self.LOW:  # transmit on
-                    self.transmit_tune = 1
-                    txopt.on()
-                    cw(1)
-                elif self.state_key_dit() == self.LOW:  # transmit off
-                    self.transmit_tune = 0
-
-                    cw(0)
-                    txopt.off()
-                return
-
-
-
-            elif self.adj_sidetone == 1:  # begin tune of sidetone
-
-                self.keyerSate = self.IDLE
-
-                if self.state_key_dah() == self.LOW:  # transmit on
-                    if self.sidetone_freq > 1500:
-                        text2beep("max")
-                    else:
-                        self.sidetone_freq = self.sidetone_freq + 10
-                        cwt.set_tonfreq(self.sidetone_freq)  # change the Freq
-                        oe.print_smal("sidetone_freq:" + str(self.sidetone_freq), cb.comannd_state)
-                        beep("-")
-
-                elif self.state_key_dit() == self.LOW:  # transmit off
-                    if self.sidetone_freq < 200:
-                        text2beep("min")
-                    else:
-                        self.sidetone_freq = self.sidetone_freq - 10
-                        cwt.set_tonfreq(self.sidetone_freq)
-                        oe.print_smal("sidetone_freq:" + str(self.sidetone_freq), cb.comannd_state)
-
-                        beep(".")
-                return
-
-
-            elif self.adj_sidetone_volume == 1:  # adjust sidetone volume
-
-                self.keyerSate = self.IDLE
-                self.tx_enable = 1
-                # tx.on()
-
-                if self.state_key_dah() == self.LOW:  # transmit on
-                    if self.sidetone_volume >= 30:
-                        text2beep("max")
-                    else:
-                        self.sidetone_volume = self.sidetone_volume + 1
-                        cwt.volume(self.sidetone_volume * 200)
-                        oe.print_smal("sidetone:" + str(self.sidetone_volume * 200), cb.comannd_state)
-                        # print(self.sidetone_volume)
-                        beep("-")
-
-                elif self.state_key_dit() == self.LOW:  # transmit off
-                    if self.sidetone_volume <= 0:
-                        text2beep("min")
-                    else:
-                        self.sidetone_volume = self.sidetone_volume - 1
-                        cwt.volume(self.sidetone_volume * 200)
-                        oe.print_smal("sidetone:" + str(self.sidetone_volume * 200), cb.comannd_state)
-                        # print(self.sidetone_volume)
-                        beep(".")
-                return
-            
-            elif self.adj_ratio == 1:  # adjust ratio 
-
-                self.keyerSate = self.IDLE
-                self.tx_enable = 1
-                # tx.on()
-
-                if self.state_key_dah() == self.LOW:  # transmit on
-                    if self.ratio >= 6: #max ratio
-                        self.ratio = 6
-                        text2beep("max")
-                    else:
-                        self.ratio = round(self.ratio + 0.1,1) 
-                        cw_time.set_ratio(self.ratio)
-                        oe.print_smal("ratio:" + str(self.ratio), cb.comannd_state)
-                        # print(self.sidetone_volume)
-                        beep("-")
-
-                elif self.state_key_dit() == self.LOW:  # transmit off
-                    if self.ratio <= 1.3: #min ratio
-                        self.ratio = 1.3
-                        text2beep("min")
-                    else:
-                        self.ratio = round(self.ratio - 0.1,1)
-                        cw_time.set_ratio(self.ratio)
-                        oe.print_smal("ratio:" + str(self.ratio), cb.comannd_state)
-                        # print(self.sidetone_volume)
-                        beep(".")
-                return
-            
-            elif self.adj_weighting == 1:  # adjust ratio 
-
-                self.keyerSate = self.IDLE
-                self.tx_enable = 1
-                # tx.on()
-
-                if self.state_key_dah() == self.LOW:  # transmit on
-                    if self.weighting >= 90: #max ratio
-                        self.weighting = 90
-                        text2beep("max")
-                    else:
-                        self.weighting =  self.weighting +  1
-                        cw_time.set_weighting(self.weighting)
-                        oe.print_smal("weighting:" + str(self.weighting), cb.comannd_state)
-                        # print(self.sidetone_volume)
-                        beep("-")
-
-                elif self.state_key_dit() == self.LOW:  # transmit off
-                    if self.weighting <= 10: #min ratio
-                        self.weighting = 10
-                        text2beep("min")
-                    else:
-                        self.weighting =  self.weighting -1
-                        cw_time.set_weighting(self.weighting)
-                        oe.print_smal("weighting:" + str(self.weighting), cb.comannd_state)
-                        # print(self.sidetone_volume)
-                        beep(".")
-                return
-            
-
-
-            elif self.adj_wpm == 1 or cb.short_c_state == 1 or cb.short_c_state == 2:  # begin tune
-
-                self.keyerSate = self.IDLE
-
-                if cb.short_c_state == 2 or self.adj_wpm == 1:  # wpm adjust
-                    txopt.off()
-                    # wpm mode
-
-                    if self.state_key_dah() == self.LOW:  # transmit on
-                        self.wpm = self.wpm + 1
-                        cw_time.set_wpm(self.wpm)
-                        oe.print_big("WPM:  " + str(self.wpm), cb.comannd_state)
-                        beep(".")
-
-                    elif self.state_key_dit() == self.LOW:  # transmit off
-                        if self.wpm >= 10:
-                            self.wpm = self.wpm - 1
-                        cw_time.set_wpm(self.wpm)
-                        oe.print_big("WPM:  " + str(self.wpm), cb.comannd_state)
-                        beep(".")
-
-                elif cb.short_c_state == 1:  # send memory text
-                    txopt.off()
-                    # cq mode
-                    if self.state_key_dah() == self.LOW:  # transmit on
-                        if self.cq < len(self.cq_liste) - 1:
-                            self.cq = self.cq + 1
-                        else:
-                            self.cq = 0
-
-                       # oe.print_smal("" + self.cq_liste[self.cq], cb.comannd_state)
-                        tik.clear_buffer()
-                        oe.print_ticker_oled("" + self.cq_liste[self.cq],0)
-                        beep(".")
-
-                    elif self.state_key_dit() == self.LOW:  # transmit off
-                        txopt.on()
-                        text2cw(self.cq_liste[self.cq])
-                        txopt.off()
-
-                txopt.on()
-                return
-
-
-
-        else:  # wenn  commad mode ende dann auch tune :-)
-            self.tune = 0
-
-            self.adj_sidetone = 0
-            self.adj_wpm = 0
-            self.adj_sidetone_volume = 0
-            self.adj_ratio = 0
-            self.adj_weighting = 0 
-            self.request = 0
-
         if self.keyerState == self.IDLE:
-            # Wait for direct or latched paddle press
-            # word grenze erkennen
-
-            if utime.ticks_ms() > (self.ktimer_end + cw_time.dit_time() * 4.5):  # Word space time
-                if self.in_word:
-                    self.in_word = False
-
-                    #oe.print_smal(self.word, 0)
-                    oe.print_ticker_no_oled(self.word, 0) # print word to console/ble, not to ticker oled
-                    oe.print_ticker_oled(" ", 0) # print "space" char for ticker
-                    self.word = ""
-
-            if utime.ticks_ms() > (self.ktimer_end + cw_time.dit_time() * 1.5): # chare space time
-
-                if self.in_char:
-                    self.in_char = False
-
-                  
-                    self.word = self.word + decode(self.char,self.decoder_enable)
-                    
-                    oe.print_ticker_oled(decode(self.char,self.decoder_enable),0) # print char for ticker
-
-                    # if cb.comannd_stare_wpm == 1:
-
-                    if cb.comannd_state == 1:  # "1" ->comand mode
-                        Char = decode(self.char,self.decoder_enable)
-                        # comand mode ----------------
-                        if Char == "i":  # TX enable(on) disable(off)
-                            oe.print_smal("i tx enable", cb.comannd_state)
-                            if self.request == 1:
-
-                                if self.tx_enable:
-                                    text2beep("on")
-                                else:
-                                    text2beep("off")
-                                self.char = ""
-                            else:
-                                self.tx_enable = not self.tx_enable
-                                if self.tx_enable:
-                                    txopt.on()
-                                    oe.print_smal("tx_enable:on", cb.comannd_state)
-                                    text2beep("on")
-                                else:
-                                    text2beep("off")
-                                    oe.print_smal("tx_enable:off", cb.comannd_state)
-                                    txopt.off()
-
-                                cb.button_command_off()
-                                
-                        if Char == "d":  # decoder help enable(on) disable(off)
-                            oe.print_smal("d decoder help", cb.comannd_state)
-                            if self.request == 1:
-
-                                if self.decoder_enable:
-                                    text2beep("on")
-                                else:
-                                    text2beep("off")
-                                self.char = ""
-                            else:
-                                self.decoder_enable = not self.decoder_enable
-                                if self.decoder_enable:
-                                    txopt.on()
-                                    oe.print_smal("d decoder help:on", cb.comannd_state)
-                                    text2beep("on")
-                                else:
-                                    text2beep("off")
-                                    oe.print_smal("d decoder help:off", cb.comannd_state)
-                                    txopt.off()
-
-                                cb.button_command_off()
-                                
-
-
-
-                        elif Char == "o":  # TX enable(on) disable(off)
-                            oe.print_smal("o sidetone on/off", cb.comannd_state)
-                            if self.request == 1:
-                                if self.sidetone_enable:
-                                    self.print_request("on")
-                                else:
-                                    self.print_request("off")
-                                cb.button_command_off()
-
-                            else:
-                                self.sidetone_enable = not self.sidetone_enable
-                                if self.sidetone_enable:
-                                    cwt.onoff(1)
-                                    oe.print_smal("sideton_enable:on", cb.comannd_state)
-                                    text2beep("on")
-                                else:
-                                    text2beep("off")
-                                    cwt.onoff(0)
-                                    oe.print_smal("sideton_enable:off", cb.comannd_state)
-                                    cb.button_command_off()
-                                print("sidetone", self.tx_enable)
-                                cb.button_command_off()
-
-                        elif Char == "t":  # tune mode
-                            oe.print_smal("T tune mode", cb.comannd_state)
-                            self.tune = 1
-                            if self.tune:
-                                text2beep("on")
-                        
-                        # Get current time in UTC
-                        elif Char == "c":  # clock mode
-
-                            current_time = utime.gmtime()
-
-                            # Format the time
-                            formatted_time = "   {:02}:{:02}:{:02}".format(
-                                current_time[3],  # hour
-                                current_time[4],  # minute
-                                current_time[5]  # second
-
-                            )
-                            oe.print_big(formatted_time, cb.comannd_state)
-                            text2beep("time")
-                            # text2beep(formatted_time)
-                            cb.button_command_off()
-
-        
-                            
-                        elif Char == "h":  # Set weighting and dah to dit ratio to defaults
-                            
-                            self.weighting =  50
-                            cw_time.set_weighting(self.weighting)
-                            
-                            self.ratio = 3.0 
-                            cw_time.set_ratio(self.ratio)
-                            
-                            oe.print_big("defaults r/w ", cb.comannd_state)
-                            text2beep("ok")
-                            cb.button_command_off()
-
-
-
-                        elif Char == "r":  # ratio  controll
-                            oe.print_smal("r ratio dit/da ", cb.comannd_state)
-                            if self.request == 1:
-                                self.print_request(str(self.ratio))
-
-                            else:
-                                self.adj_ratio = 1
-                                
-                        elif Char == "l":  # weighting  controll
-                            oe.print_smal("l weighting dit/da ", cb.comannd_state)
-                            if self.request == 1:
-                                self.print_request(str(self.weighting))
-
-                            else:
-                                self.adj_weighting = 1
-                                
-                        elif Char == "v":  # sidetone volume controll
-                            oe.print_smal("v sidetone volume", cb.comannd_state)
-                            if self.request == 1:
-                                self.print_request(str(self.sidetone_volume * 200))
-
-                            else:
-                                self.adj_sidetone_volume = 1
-
-
-                        elif Char == "?":  # request of parameters
-                            oe.print_smal("? request of parameters", cb.comannd_state)
-                            sleep(1)
-                            self.request = 1
-                            self.char = ""
-
-                        elif Char == "/":
-                            oe.print_smal("/ command exit", cb.comannd_state)
-                            self.print_parameter()
-                            cwt.set2ton()
-                            cb.button_command_off()
-
-
-                        elif Char == "x":  # command exit
-
-                            cwt.set2ton()
-                            cb.button_command_off()
-
-                        elif Char == "w":
-                            if self.request == 1:
-                                self.print_request(str(self.wpm))
-
-                            else:
-                                self.adj_wpm = 1
-
-
-
-
-
-
-                        elif Char == "f":  # adjust sidetone frequenz
-                            oe.print_smal("f adjust sidetone", cb.comannd_state)
-                            if self.request == 1:
-
-                                self.print_request(str(self.sidetone_freq))
-
-                            else:
-                                self.adj_sidetone = 1
-
-
-
-                        elif Char == "m":  # Iambic mode a/b
-                            if self.request == 1:
-                                if self.iambic_mode == 16:
-                                    self.print_request("B")
-                                else:
-                                    self.print_request("A")
-                            cb.button_command_off()
-
-
-
-                        elif Char == "a":  #
-                            oe.print_smal("a set iambic a", cb.comannd_state)
-                            text2beep("a")
-                            self.iambic_mode = 0  # 0x10     # 0 for Iambic A, 1 for Iambic B
-                            cb.button_command_off()
-
-                            self.write_jsondata()  # save parameter afer change
-
-
-
-                        elif Char == "s":  # save parameter to  file
-                            oe.print_smal("s save parameter", cb.comannd_state)
-                            self.write_jsondata()  # save parameter afer change
-                            text2beep("save")
-                            cb.button_command_off()
-
-
-                        elif Char == "b":  # adjust sidetone frequenz
-                            oe.print_smal("b set iambic b", cb.comannd_state)
-                            text2beep("b")
-                            self.iambic_mode = 0x10  # 0x10     # 0 for Iambic A, 1 for Iambic B
-                            cb.button_command_off()
-                        else:
-                            self.char = ""
-
-                    else:
-
-                        self.char = ""
-
-            if ((self.state_key_dit() == self.LOW) or (self.state_key_dah() == self.LOW) or (self.keyerControl & 0x03)):
-                self.update_PaddleLatch()
+            self.char = ""
+            self.update_PaddleLatch()
+            if self.keyerControl & 3:
                 self.keyerState = self.CHK_DIT
-                w_ideal.update()  # update clear display time
-
-
         elif self.keyerState == self.CHK_DIT:
             # See if the dit paddle was pressed
 
             if (self.keyerControl & self.DIT_L):
                 self.keyerControl |= self.DIT_PROC
-                self.ktimer = cw_time.dit_time()
+                # self.ktimer = cw_time.dit_time()
+                
+                self.ktimer   = time.ticks_add(time.ticks_ms(), int(cw_time.dit_time()))
                 self.keyerState = self.KEYED_PREP
                 self.in_char = True
                 self.in_word = True
-                self.char += "."
+                self.symbol = "."
             else:
                 self.keyerState = self.CHK_DAH;
 
@@ -1462,40 +735,50 @@ x -> exit Command mode
             # See if dah paddle was pressed
 
             if (self.keyerControl & self.DAH_L):
-                self.ktimer = cw_time.dit_time() * cw_time.get_ratio() #ration 
+                # self.ktimer = cw_time.dit_time() * cw_time.get_ratio() #ration
+                self.ktimer = time.ticks_add(time.ticks_ms(), int(cw_time.dit_time() * cw_time.get_ratio()))
+                 
                 self.keyerState = self.KEYED_PREP
                 self.in_char = True
                 self.in_word = True
-                self.char += "-"
+                self.symbol = "-"
             else:
                 self.keyerState = self.IDLE;
 
         elif self.keyerState == self.KEYED_PREP:
 
             self.Key_state = self.HIGH
+            self.decoder.begin(time.ticks_ms(), self.symbol)
             cw(True)
 
-            self.ktimer += utime.ticks_ms()  # set ktimer to interval end time
+            #self.ktimer += utime.ticks_ms()  # set ktimer to interval end time
             self.keyerControl &= ~(self.DIT_L + self.DAH_L)  # clear both paddle latch bits
             self.keyerState = self.KEYED  # next state
 
         elif self.keyerState == self.KEYED:
-            if (utime.ticks_ms() > self.ktimer):  # are we at end of key down?
+            # if (utime.ticks_ms() > self.ktimer):  # are we at end of key down?
+            if time.ticks_diff(self.ktimer, time.ticks_ms()) < 0 :   
                 self.Key_sate = 0
                 cw(False)
+                self.decoder.end(time.ticks_ms())
+                 
 
-                self.ktimer = utime.ticks_ms() + cw_time.pdit_time()  # inter-elemet time
+                # self.ktimer = utime.ticks_ms() + cw_time.pdit_time()  # inter-elemet time
+                
+                self.ktimer = time.ticks_add(time.ticks_ms(), int(cw_time.pdit_time()))
                 self.keyerState = self.INTER_ELEMENT  # next state
             else:
-                if (self.keyerControl & self.iambic_mode):
+                if self.iambic_mode == 16:
                     self.update_PaddleLatch()  # early paddle latch in Iambic B mode
 
 
 
         elif self.keyerState == self.INTER_ELEMENT:
             self.update_PaddleLatch()  # latch paddle state
-            if (utime.ticks_ms() > self.ktimer):  # are we at end of inter-space ?
-                self.ktimer_end = utime.ticks_ms()
+            #if (utime.ticks_ms() > self.ktimer):  # are we at end of inter-space ?
+            if time.ticks_diff(self.ktimer, time.ticks_ms()) < 0 :    
+                # self.ktimer_end = utime.ticks_ms()
+                self.ktimer_end = time.ticks_add(time.ticks_ms(), 0)
                 if (self.keyerControl & self.DIT_PROC):  # was it a dir or dah?
                     self.keyerControl &= ~(self.DIT_L + self.DIT_PROC)  # clear two bits
                     self.keyerState = self.CHK_DAH  # dit done, check for dah
@@ -1504,128 +787,158 @@ x -> exit Command mode
                     self.keyerControl &= ~(self.DAH_L)  # clear dah latch
                     self.keyerState = self.IDLE  # go idle
 
+def cw(on):
+    if not on:
+        tx.drive(False)
+    cwt.tone(on)
+    if on:
+        tx.drive(not command.active and not command.feedback)
 
-# transmit pattern
-def play(pattern):
-    #print(f"play-DOTtime:{cw_time.dit_time()}, {cw_time.pdit_time()}")
-    for sound in pattern:
-        if sound == '.':
-            cw(True)
-            
-            utime.sleep(cw_time.dit_time() / 1000)
+class Ticker:
+    def __init__(self, oled, player):
+        self.oled, self.player = oled, player
+        self.line = ''
+        self.dirty = False
+        try:
+            import writer, freesans20
+            self.font = writer.Writer(oled, freesans20, False)
+        except ImportError:
+            self.font = None
 
-            cw(False)
-            
-            utime.sleep(cw_time.pdit_time() / 1000)
-        elif sound == '-':
-            cw(True)
-           
-            utime.sleep(cw_time.get_ratio() * cw_time.dit_time() / 1000) # ration 2.3-3.7
-            cw(False)
-            
-            utime.sleep(cw_time.pdit_time() / 1000)
-        elif sound == ' ':
-           
-            utime.sleep(4 * cw_time.pdit_time() / 1000)
-    utime.sleep(2 * cw_time.pdit_time() / 1000)
-
-
-def beep(pattern):  # online Tone
-    
-    for sound in pattern:
-        if sound == '.':
-            cw_beep(True)
-
-            utime.sleep(cw_time.dit_time() / 1000)
-
-            cw_beep(False)
-            utime.sleep(cw_time.pdit_time() / 1000)
-        elif sound == '-':
-            cw_beep(True)
-            utime.sleep(cw_time.get_ratio() * cw_time.dit_time() / 1000)
-            cw_beep(False)
-            utime.sleep(cw_time.pdit_time() / 1000)
-        elif sound == ' ':
-            utime.sleep(4 * cw_time.pdit_time() / 1000)
-    utime.sleep(2 * cw_time.pdit_time() / 1000)
-
-
-def text2cw(str):
-    for c in str:
-
-        if cb.button_press() == 0:
-            print("break")
-            return
+    def emit(self, text):
+        self.line = (self.line + text)[-16:]
+        self.dirty = True
+        sys.stdout.write(text)
+    def draw(self):
+        self.oled.fill(0)
+        self.oled.text('%s  %2d WPM' % (tx.status(),cw_time.wpm_t),0,0)
+        if self.font:
+            while self.font.stringlen(self.line) > 126:
+                self.line = self.line[1:]
+            self.font.set_textpos(1,10)
+            self.font.printstring(self.line)
         else:
-            play(encode(c))
+            self.oled.text(self.line,0,16)
+        self.oled.show()
+        self.dirty = False
 
-
-def text2beep(str):
-    for c in str:
-
-        if cb.button_press() == 0:
-            print("break")
-            return
+def run():
+    oled = ssd1306.SSD1306_I2C(128,32,machine.I2C(1,scl=Pin(18),sda=Pin(19),freq=400000))
+    oled.rotate(0)
+    oled.fill(0)
+    oled.text("DL2DBG 1.0",0,0)
+    oled.text("TX OFF",0,16)
+    oled.show()
+    player = Player(cw, cfg["wpm"])
+    ticker = Ticker(oled, player)
+    menu = LocalSpeed(cfg.get("cq_txt_liste", []))
+    button = TouchPad(Pin(14))
+    command_pin = TouchPad(Pin(27))
+    global command
+    command = ModeCommand(pad,player,ticker,cwt,cw_time)
+    command.settings = settings
+    command.tx = tx
+    command.audible = bool(cfg.get("sidetone_enable",True))
+    pad.decoder = PaddleDecoder(pause_unit(cw_time), command.emit)
+    pad.decoder.verbose = bool(cfg.get("decoder_enable",False))
+    while True:
+        now = time.ticks_ms()
+        dit = not pad.state_key_dit()
+        dah = not pad.state_key_dah()
+        pressed = dit or dah
+        try:
+            touched = button.read() <= 201
+        except ValueError:
+            touched = menu.raw
+        try:
+            cmd_touch = command_pin.read() <= 201
+        except ValueError:
+            cmd_touch = None
+        if cmd_touch is None:
+            cmd_touch = command.raw
+        if command.active and (pressed or pad.keyerState != pad.IDLE):
+            command.last = now
+        if not command.active and (pressed or touched):
+            if command.label:
+                command.label = ''
+                ticker.dirty = True
+        was_tuning = command.tune
+        if was_tuning and cmd_touch:
+            command.armed = False
+        command.update(now,cmd_touch,not (was_tuning or pressed or touched or menu.edit or menu.cq
+            or pad.decoder.pattern or pad.keyerState != pad.IDLE))
+        old_edit = menu.edit
+        old_cq = menu.cq
+        old_index = menu.index
+        captured = menu.update(now,touched,dit,dah,pad.keyerState == pad.IDLE and not command.active,player)
+        if not (player.queue or player.busy):
+            command.feedback = False
+        cwt.onoff(command.active or command.feedback or command.audible)
+        if was_tuning:
+            command.tune_step(now,dit,dah,cmd_touch)
+            tx.drive(command.carrier)
+            captured = True
+            if not command.tune:
+                menu.block = pressed
+        if command.frequency(now,dit,dah):
+            captured = True
+        if old_edit != menu.edit or old_cq != menu.cq or old_index != menu.index:
+            ticker.dirty = True
+        manual = pressed or pad.keyerState != pad.IDLE or (pad.keyerControl & 3)
+        if pad.keyerState == pad.IDLE and sync_speed(player, cw_time, pad.decoder):
+            ticker.dirty = True
+        if pressed and (player.busy or player.queue):
+            player.stop()
+            menu.block = True
+            captured = True
+        if captured:
+            manual = False
+        elif manual:
+            pad.cycle()
         else:
-            beep(encode(c))
+            player.cycle(now)
+        pad.decoder.poll(time.ticks_ms())
+        if ticker.dirty and not manual and not player.busy:
+            if command.label == '/':
+                oled.fill(0)
+                for i,line in enumerate(command.overview()):
+                    oled.text(line,0,i*11)
+                oled.show()
+                ticker.dirty = False
+            elif command.label:
+                oled.fill(0)
+                oled.text(("CMD " if command.active else "MODE ") + tx.status(),0,0)
+                oled.text(command.label,0,16)
+                oled.show()
+                ticker.dirty = False
+            elif menu.cq:
+                oled.fill(0)
+                oled.text("CQ %d/%d %s" % (menu.index+1,len(menu.texts),tx.status()),0,0)
+                preview = menu.preview()
+                oled.text(preview[:16],0,11)
+                oled.text(preview[16:32],0,22)
+                oled.show()
+                ticker.dirty = False
+            elif menu.edit:
+                oled.fill(0)
+                oled.text("WPM %2d   %s" % (player.local,tx.status()),0,0)
+                oled.text("DIT -    DAH +",0,12)
+                oled.text("WPM: Ende",0,23)
+                oled.show()
+                ticker.dirty = False
+            else:
+                ticker.draw()
+        time.sleep_ms(1)
 
+tx = TxGate(lock)
+cwt = cw_sound(12)
+try:
+    cwt.set_tonfreq(cfg["sidetone_freq"])
+    cwt.volume(cfg["sidetone_volume"] * 200)
+    cw_time = cw_timing(cfg["wpm"],cfg["weighting"],cfg["ratio"])
+    pad = Iambic(32,33)
+    run()
+finally:
+    lock.value(0)
+    cwt.pwm_ton.deinit()
 
-# ----------------------------------------
-
-# Setup Hardware pin on esp32
-
-onboard_led = 2
-extern_led_pin = 23
-tx_opt_pin = 4
-cw_sound_pin = 12
-
-touchPad_dit_pin = 32
-touchPad_dah_pin = 33
-
-touchPad_command_pin = 27
-touchPad_wpm_pin = 14
-
-# hier WIFI reinkopieren
-
-
-# paddle instance
-print("keyer")
-
-# setting different hardware
-
-#ble = ESP32_BLE("ESP32BLE_CW")  # BLE  enable # use Serial Terminal like "esp32 ble terminal  on iphone"
-ble = ESP32_BLE_pass("ESP32BLE_CW") # BLE  disable  an empty class definition
-
-#oe = CONSOLE_Print() # print only console
-oe = OLED_Print()  # print with oled display and BLE
-#oe = BLE_Print()    # now OLED,  only print and BLE
-
-# user class
-
-tik = Ticker()
-w_ideal = watch_ideal()
-
-txopt = tx_opt(tx_opt_pin)
-cwt = cw_sound(cw_sound_pin)
-
-cw_time = cw_timing(18)  # classe "cwtiming" are use, def wpm18 or defition from json  file
-
-cb = command_button(touchPad_command_pin, touchPad_wpm_pin, onboard_led, extern_led_pin)
-iambic = Iambic(touchPad_dit_pin, touchPad_dah_pin)
-
-oe.print_big("Keyer ready", 0)
-text2beep("r")  # ready
-sleep(0.1)
-
-#"Message of the day string"
-motd  = "uli dl2dbg " + VERSION
-#motd  = "dl2dbg "+ VERSION
-for x in motd:
-    oe.print_ticker_oled(x,0) 
-    sleep(0.02)
-sleep(0.5) #display time
-tik.clear_buffer() # buffer clear clear display
-
-# --------
-while True:
-    iambic.cycle()
