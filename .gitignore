@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.mpy
+cq-lokal.json
+wk_settings_*.json
+sicherung-esp-*/
